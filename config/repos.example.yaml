@@ -1,0 +1,36 @@
+repos:
+  - id: repo-a
+    language: java                 # java | python,决定构建 / 依赖解析 / 修复工具链
+    url: git@intranet:team/repo-a.git
+    delivery_branch: release/2026-12
+    owner: 【负责人】
+    build:
+      tool: maven
+      command: mvn -B -s settings-intranet.xml clean package
+      settings_file: settings-intranet.xml   # 含内网 Maven 私库地址,凭据由 CI 注入
+      artifacts: ["target/*.jar"]
+      jdk: "17"
+    scan:
+      sonarqube: { project_key: "team:repo-a", quality_profile: dept-java-v1 }
+      trivy: { severities: [HIGH, CRITICAL], scan_artifacts: true, scan_image: null }
+    testable: true          # 自动修复试点开关,无测试仓库置 false
+
+  - id: repo-b
+    language: python
+    url: git@intranet:team/repo-b.git
+    delivery_branch: release/2026-12
+    owner: 【负责人】
+    build:
+      tool: poetry
+      command: poetry build
+      index_url: https://pypi.intranet/simple   # 内网 PyPI 源
+      artifacts: ["dist/*.whl"]
+      python: "3.11"
+    scan:
+      sonarqube: { project_key: "team:repo-b", quality_profile: dept-python-v1 }
+      trivy: { severities: [HIGH, CRITICAL], scan_artifacts: true, scan_image: null }
+    testable: false
+
+artifact_repo:                    # 构建产物归档与下载(JAR / Wheel / 镜像统一)
+  url: https://nexus.intranet/repository/deliveries
+  path_prefix: "{repo}/{sha}"     # 按 仓库 + 运行 SHA 组织,报告附只读下载地址

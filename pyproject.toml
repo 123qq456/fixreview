@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fixreview"
+version = "0.1.0"
+description = "上线前质量与漏洞整改智能体:不止发现问题,还产出修复动作与修复后的验证证据"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6.0"]
+
+[project.scripts]
+fixreview = "fixreview.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
