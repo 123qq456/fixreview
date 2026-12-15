@@ -20,7 +20,7 @@ class Severity(str, Enum):
             return cls.CRITICAL
         if value in ("CRITICAL",):
             return cls.HIGH  # SonarQube CRITICAL 对齐报告口径 HIGH
-        if value in ("MAJOR",):
+        if value in ("MAJOR", "MODERATE"):
             return cls.MEDIUM
         return {"HIGH": cls.HIGH, "MEDIUM": cls.MEDIUM, "LOW": cls.LOW}.get(value, cls.LOW)
 

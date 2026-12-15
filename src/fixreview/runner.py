@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -18,7 +19,10 @@ from pathlib import Path
 from typing import List, Optional
 
 from .aggregate import BaselineStore, assign_ids, classify, dedupe, diff_baseline
+from .builtin_sca import OSCAError, scan_dependencies
 from .build import annotate, parse_maven_tree, parse_pip_tree, publish_artifacts, run_build
+from .javasast import scan_java
+from .pysast import scan_python
 from .config import GlobalConfig, RepoConfig, load_config
 from .fixes import apply_python_dependency_fix, plan_fix
 from .issuestore import IssueStore
@@ -119,32 +123,53 @@ def run_pipeline(
     if not dep_index:
         ctx.note_partial("依赖路径", "依赖树解析失败,直接/传递标记缺失")
 
-    # ③ Trivy:源码依赖清单 + 构建产物(能构建时必扫)
-    trivy = TrivyScanner(repo.scan, db_dir=trivy_db_dir or "")
-    try:
-        findings += trivy.scan_fs(workspace, repo.id)
-    except ScannerError as exc:
-        ctx.note_partial("SCA(源码清单)", str(exc))
-    if build_ok and repo.scan.scan_artifacts:
-        for art in artifacts:
-            try:
-                findings += trivy.scan_artifact(art, repo.id)
-            except ScannerError as exc:
-                ctx.note_partial("产物扫描(%s)" % Path(art).name, str(exc))
-    if build_ok and repo.scan.scan_image:
+    # ③ SCA(组件漏洞):engine 决定 外接 Trivy / 内置 OSV 快照
+    engine = (repo.scan.engine or "auto").lower()
+    trivy_present = shutil.which("trivy") is not None
+    use_trivy = engine == "external" or (engine == "auto" and trivy_present)
+    if use_trivy:
+        trivy = TrivyScanner(repo.scan, db_dir=trivy_db_dir or "")
         try:
-            findings += trivy.scan_image(repo.scan.scan_image, repo.id)
+            findings += trivy.scan_fs(workspace, repo.id)
         except ScannerError as exc:
-            ctx.note_partial("镜像扫描", str(exc))
+            ctx.note_partial("SCA(源码清单)", str(exc))
+        if build_ok and repo.scan.scan_artifacts:
+            for art in artifacts:
+                try:
+                    findings += trivy.scan_artifact(art, repo.id)
+                except ScannerError as exc:
+                    ctx.note_partial("产物扫描(%s)" % Path(art).name, str(exc))
+        if build_ok and repo.scan.scan_image:
+            try:
+                findings += trivy.scan_image(repo.scan.scan_image, repo.id)
+            except ScannerError as exc:
+                ctx.note_partial("镜像扫描", str(exc))
+    else:
+        # 内置引擎:解析依赖清单 + OSV 漏洞库(本地快照,同口径复扫)
+        try:
+            sca_findings, snapshot_digest = scan_dependencies(
+                workspace, repo.id, db_dir=trivy_db_dir or ".fixreview_db", refresh=os.environ.get("FIXREVIEW_REFRESH_DB") == "1")
+            findings += sca_findings
+            ctx.fingerprint["trivy_db_digest"] = snapshot_digest
+            ctx.fingerprint["sca_engine"] = "builtin-osv"
+            if engine == "auto" and repo.scan.scan_artifacts:
+                ctx.note_partial("产物扫描/镜像扫描", "未安装 Trivy,内置引擎仅扫依赖清单(engine=builtin 可免注)")
+        except OSCAError as exc:
+            ctx.note_partial("SCA(依赖漏洞)", "%s;可配置 FIXREVIEW_OSV_ENDPOINT 指向内网镜像" % exc)
 
-    # ④ SonarQube(Web API 拉取;CI 已执行 sonar-scanner 上报)
+    # ④ SAST(代码质量):外接 SonarQube / 内置规则扫描(零依赖可用)
     if sonar_base_url:
         try:
             findings += SonarScanner(repo.scan, sonar_base_url, sonar_token or "").fetch(repo.id)
+            ctx.fingerprint["sast_engine"] = "sonarqube"
         except ScannerError as exc:
             ctx.note_partial("代码质量扫描", str(exc))
+    elif engine != "external":
+        findings += scan_python(workspace, repo.id)
+        findings += scan_java(workspace, repo.id)
+        ctx.fingerprint["sast_engine"] = "builtin-pysast/javasast"
     else:
-        ctx.note_partial("代码质量扫描", "未提供 sonar-base-url,跳过")
+        ctx.note_partial("代码质量扫描", "engine=external 且未提供 sonar-base-url,跳过")
 
     # ⑤ 完整度终判:一个可用结果都没有 → FAILED
     if ctx.completeness == Completeness.PARTIAL and not findings and not build_ok:
@@ -223,7 +248,7 @@ def run_verify(
     ))
     fix_sha = res.ctx.sha
     target_desc = "、".join("%s(%s)" % (t.source, t.severity.value) for t in targets)
-    md = render_report_two(res.ctx, fix_sha, target_desc, result)
+    md = render_report_two(base_ctx, fix_sha, target_desc, result)
     stem = "report2_%s_%s" % (repo_id, fix_sha[:8])
     md_path, html_path = write_reports(out_dir, stem, md)
     return result, md_path, html_path
@@ -236,6 +261,91 @@ def dump_archive(path: str, result: PipelineResult) -> None:
         "ctx": result.ctx.to_dict(),
         "findings": [f.to_dict() for f in result.findings],
     }, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _vtuple(ver: str):
+    import re as _re
+    return tuple(int(x) if x.isdigit() else 0 for x in _re.findall(r"\d+", ver or "0"))
+
+
+def run_fix(config_path: str, repo_id: str, workspace: str, archive_json: str,
+            push: bool = True, create_mr: bool = True, base: str = "") -> List[dict]:
+    """执行 T1 自动修复:按组件分组 → secfix 分支 → 改写/recipe → 提交 → 推送 → MR(§3.4)。
+
+    一个问题(或一个组件的一组收敛变更)一个 PR;fix-bot 只推分支开 MR,无合并权限。
+    """
+    from . import fixes as fx
+    from . import gitops, recipes as rcp
+    from .gitclient import GitHostingError, create_mr_for_fix
+
+    cfg = load_config(config_path)
+    repo = cfg.repo(repo_id)
+    archive = json.loads(Path(archive_json).read_text(encoding="utf-8"))
+    findings = [Finding.from_dict(d) for d in archive["findings"]]
+
+    groups: dict = {}
+    for f in findings:
+        if f.triage.value != "T1":
+            continue
+        groups.setdefault(f.dep_name or f.source, []).append(f)
+
+    remote = gitops.remote_url(workspace)
+    results: List[dict] = []
+    for key, fs in groups.items():
+        issue_id = fs[0].source if len(fs) == 1 else key.replace(":", "_").replace("/", "-")
+        branch = fx.branch_name(issue_id)
+        try:
+            gitops._git(["checkout", base or repo.delivery_branch or "HEAD"], workspace)
+            gitops._git(["checkout", "-B", branch], workspace)
+            changed: List[str] = []
+            actions = []
+            # 依赖升级:同组件收敛到最高修复版本(一次改写,避免逐条覆盖)
+            plans = [p for p in (fx.plan_fix(f) for f in fs) if p]
+            py_plans = [p for p in plans if p["tool"] == "python-rewrite"]
+            ow_plans = [p for p in plans if p["tool"] == "openrewrite"]
+            if py_plans:
+                target = max((p["target_version"] for p in py_plans), key=_vtuple)
+                changed += fx.apply_python_dependency_fix(workspace, py_plans[0]["pkg"], target)
+                actions.append("%s → %s(收敛最高修复版本)" % (py_plans[0]["pkg"], target))
+            for p in ow_plans:
+                r = gitops.run_openrewrite(workspace, p["command"])
+                changed += r.get("changed", [])
+                actions.append("OpenRewrite %s → %s" % (p.get("dep", ""), p["target_version"]))
+            # 规则化代码修复(recipe)
+            for f in fs:
+                rule = rcp.recipe_for(f)
+                if rule:
+                    changed += rcp.apply_recipe(rule, workspace)
+                    actions.append("recipe %s" % rule)
+            if not changed:
+                results.append({"branch": branch, "status": "no-change", "issues": [f.source for f in fs]})
+                continue
+            commit = gitops.commit_changes(
+                workspace,
+                "fix: %s\n\n%s" % (issue_id, ";".join(actions)),
+                paths=sorted(set(changed)),
+            )
+            item = {"branch": branch, "commit": commit, "changed": sorted(set(changed)),
+                    "issues": [f.source for f in fs], "actions": actions, "status": "committed"}
+            if push:
+                gitops.push_branch(workspace, branch)
+                item["status"] = "pushed"
+                if create_mr:
+                    desc = "问题:%s\n基线 commit:%s\n变更:%s\n验证:CI 构建/测试 + 同口径复扫(报告二)" % (
+                        ", ".join(f.source for f in fs), archive["ctx"]["sha"][:12], "; ".join(actions))
+                    try:
+                        mr = create_mr_for_fix(
+                            remote, branch,
+                            base or repo.delivery_branch or "main",
+                            "fix: %s" % issue_id, desc)
+                        item["mr"] = mr.get("web_url", "")
+                        item["status"] = "mr-created"
+                    except GitHostingError as exc:
+                        item["status"] = "pushed(mr 失败:%s)" % exc
+            results.append(item)
+        except Exception as exc:
+            results.append({"branch": branch, "status": "error: %s" % exc, "issues": [f.source for f in fs]})
+    return results
 
 
 def apply_t1_python_fixes(workspace: str, findings: List[Finding]) -> List[dict]:

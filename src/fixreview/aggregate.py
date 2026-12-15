@@ -11,9 +11,9 @@ from .models import Finding, Severity, Triage
 
 # 规则可安全处理的代码问题(有对应确定性 recipe/脚本);按仓逐步扩充
 SAFE_RULES = {
-    "java:S2076",   # OS 命令注入:加固写法规则化
-    "python:B105",  # 硬编码密码字符串
-    "python:B602",  # subprocess shell=True
+    "PY.YAML_LOAD",    # 内置规则:yaml.load → yaml.safe_load(recipe 见 recipes.py)
+    "java:S2076",      # 外接 Sonar 规则(预留)
+    "python:B506",
 }
 
 

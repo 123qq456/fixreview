@@ -44,6 +44,7 @@ class ScanCfg:
     severities: List[str] = field(default_factory=lambda: ["HIGH", "CRITICAL"])
     scan_artifacts: bool = True
     scan_image: Optional[str] = None
+    engine: str = "auto"  # auto | builtin | external(auto:有 Trivy/Sonar 用之,否则内置)
 
 
 @dataclass
@@ -103,6 +104,7 @@ def _scan_cfg(d: dict) -> ScanCfg:
         severities=list(trivy.get("severities") or ["HIGH", "CRITICAL"]),
         scan_artifacts=bool(trivy.get("scan_artifacts", True)),
         scan_image=trivy.get("scan_image"),
+        engine=(d.get("engine") or "auto").strip().lower(),
     )
 
 

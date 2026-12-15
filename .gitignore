@@ -8,4 +8,5 @@ reports/
 baselines/
 issues.json
 *_last_run.json
+.fixreview_db/
 .DS_Store

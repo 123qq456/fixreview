@@ -56,7 +56,7 @@ def render_report_one(ctx: RunContext, findings: List[Finding]) -> str:
         state = "待修复" if f.triage.value == "T1" else ("方案待决策" if f.triage.value == "T2" else "记录")
         lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (
             f.finding_id, f.source, f.severity.value, f.location or "-", dep, f.triage.value, state))
-    if ctx.completeness.value == "PARTIAL":
+    if ctx.completeness.value in ("PARTIAL", "FAILED") and ctx.missing_scopes:
         lines.append("")
         lines.append("## 缺失范围与补救建议")
         for scope, reason in zip(ctx.missing_scopes, ctx.partial_reasons or ["-"] * len(ctx.missing_scopes)):
@@ -68,6 +68,7 @@ def render_report_one(ctx: RunContext, findings: List[Finding]) -> str:
 def render_report_two(
     ctx: RunContext, fix_sha: str, target_desc: str, result: VerifyResult,
     ci_link: str = "", pr_link: str = "", artifact_urls: Sequence[str] = (),
+    suppressions: Sequence[str] = (), db_digest_changed: bool = False,
 ) -> str:
     lines: List[str] = []
     lines.append("# 修复前后对比 · %s @ %s" % (ctx.repo_id, fix_sha[:12]))
@@ -77,6 +78,16 @@ def render_report_two(
     lines.append("新增风险:%s" % ("无" if not result.new_high else ", ".join(f.source for f in result.new_high)))
     if artifact_urls:
         lines.append("制品下载:" + ";".join(artifact_urls))
+    # ── 反粉饰约束(§3.5):抑制与漏洞库变化必须显式公示,不混入修复对比 ──
+    if suppressions:
+        lines.append("")
+        lines.append("## 抑制清单变更(suppression,需负责人审批)")
+        for s in suppressions:
+            lines.append("- %s" % s)
+    if db_digest_changed:
+        lines.append("")
+        lines.append("## 漏洞库版本变化")
+        lines.append("本次复扫漏洞库快照与基线不一致,新检出单独归入本段,**不计入修复对比**;如需严格对比,请固定同一快照后重扫。")
     if result.verdict == Verdict.PENDING_MERGE:
         lines.append("结论:**修复已验证 · 待合并**(%s,审批人:【负责人】)" % (pr_link or "PR 链接待补"))
     elif result.verdict == Verdict.VERIFIED:
